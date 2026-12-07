@@ -74,11 +74,11 @@ from datetime import datetime, timedelta
 import urllib.request, urllib.parse
 import numpy as np
 import hunter0063 as hunter
-ROUTES=('/api/scan','/api/inspect','/api/test','/api/hunter/start','/api/hunter/batch','/api/score')
+ROUTES=('/api/scan','/api/inspect','/api/test','/api/hunter/start','/api/hunter/batch','/api/score','/api/hybrid/start','/api/hybrid/batch','/api/smart/start','/api/smart/batch','/api/smart/score')
 UNIVERSE_CACHE=None
 LAST_DATA_CALL=0.0
 DATA_LOCK=threading.Lock(); UNIVERSE_LOCK=threading.Lock(); SEC_LOCK=threading.RLock(); LAST_SEC=0.0
-BUILD_REV='003.2'
+BUILD_REV='003.4'
 
 class ByteCache:
     # Bound memory on free 512MB instance. Store compressed payloads, no credentials.
@@ -129,7 +129,7 @@ def constituents():
     global UNIVERSE_CACHE
     with UNIVERSE_LOCK:
         if UNIVERSE_CACHE and time.time()-UNIVERSE_CACHE[0]<21600:return UNIVERSE_CACHE[1]
-        req=urllib.request.Request(hunter.URL,headers={'User-Agent':'SmartInvestmentMobile/003.2'})
+        req=urllib.request.Request(hunter.URL,headers={'User-Agent':'SmartInvestmentMobile/003.4'})
         with urllib.request.urlopen(req,timeout=15) as response:
             rows=hunter.parse_csv(response.read(1000000).decode('utf-8-sig'))
         UNIVERSE_CACHE=(time.time(),rows);return rows
@@ -172,47 +172,96 @@ def classify(fs,rows,c):
     for r in rows:
         s=r['symbol']
         try:
-            q=m.measure(fs[s],c);valid+=1
+            q=m.measure(fs[s],c)
             if q:qualified.append(dict(q,**r))
             else:
                 q=near_measure(fs[s],c)
                 if q:near.append(dict(q,**r))
+            valid+=1
         except (ValueError,KeyError) as e:errors[s]=str(e)[:100]
     top,early=m.rankings(qualified)
     # Keep partial lists for batch merging; final client enforces global coverage.
     return dict(observed=str(c['now']),cutoff=str(c['cutoff']),total=len(rows),valid=valid,qualified=len(qualified),early_count=len([r for r in qualified if r['early']]),rows=top,early_rows=early,near_rows=sorted(near,key=lambda r:(-r['score'],r['symbol']))[:10],near_count=len(near),errors=errors,coverage_ok=bool(rows) and valid/len(rows)>=.9)
 
-def sip_frames(symbols,c,fresh=False,stats=None):
-    out={}; windows=[(op,min(cl,op+(c['cutoff']-c['open']))) for op,cl in c['prior']]
+def fetch_window033(symbols,op,end,stats):
+    chunk={};params=dict(symbols=','.join(symbols),timeframe='1Min',start=op.isoformat(),end=(end-m.STEP).isoformat(),limit=10000,adjustment='raw',feed='sip',sort='asc');seen=set()
+    for _ in range(10):
+        stats['provider_pages']+=1;j=data_call(params)
+        for symbol,rows in j.get('bars',{}).items():
+            if symbol not in symbols:raise ValueError('Unexpected symbol mapping')
+            if any(not op<=m.utc(b['t'])<end for b in rows):raise ValueError('Provider bar outside requested window')
+            chunk.setdefault(symbol,[]).extend([[b['t'],b['o'],b['h'],b['l'],b['c'],b['v']] for b in rows])
+        t=j.get('next_page_token')
+        if not t:return chunk
+        if t in seen:raise ValueError('Repeated pagination token')
+        seen.add(t);params['page_token']=t
+    raise ValueError('Pagination limit')
+
+def required033(c,i,op,end):
+    # First prior needs matched elapsed volume plus previous closing minute only.
+    # Other priors require matched elapsed volume if session long enough.
+    if i==0:
+        n=c['cutoff']-c['open'];cl=c['prior'][0][1]
+        return ([(op,op+n)] if op+n<=cl else [])+[(cl-m.STEP,cl)]
+    if i<3 and op+(c['cutoff']-c['open'])>c['prior'][i][1]:return []
+    return [(op,end)]
+
+def window_ok033(rows,intervals,op,end):
+    if not intervals:return True
+    try:
+        f=m.frame(rows)
+        if f.index.min()<op or f.index.max()>=end:return False
+        for lo,hi in intervals:m.exact(f,lo,hi)
+        return True
+    except (ValueError,TypeError,KeyError,IndexError):return False
+
+def sip_frames(symbols,c,fresh=False,stats=None,recover=True):
+    out={};windows=[(op,min(cl,op+(c['cutoff']-c['open']))) for op,cl in c['prior']]
     windows[0]=(c['prior'][0][0],c['prior'][0][1]);windows.append((c['open'],c['cutoff']))
     if stats is None:stats={}
-    stats.update(prior_hits=0,provider_pages=0)
+    stats.update(prior_hits=0,provider_pages=0,retry_pages=0,retry_symbols=0,recovered_windows=0,retry_failures=0,initial_gap_windows=0,remaining_gap_windows=0)
     for i,(op,end) in enumerate(windows):
-        # Only reuse exact historical window and exact symbols/feed/adjustment.
-        key=('sip','raw',tuple(sorted(symbols)),str(op),str(end)); prior=i<len(windows)-1
-        chunk=PRIOR_CACHE.get(key) if prior and not fresh else None
-        if chunk is not None:stats['prior_hits']+=1
-        else:
-            chunk={};params=dict(symbols=','.join(symbols),timeframe='1Min',start=op.isoformat(),end=(end-m.STEP).isoformat(),limit=10000,adjustment='raw',feed='sip',sort='asc');seen=set()
-            for _ in range(10):
-                stats['provider_pages']+=1;j=data_call(params)
-                for symbol,rows in j.get('bars',{}).items():
-                    if symbol not in symbols:raise ValueError('Unexpected symbol mapping')
-                    chunk.setdefault(symbol,[]).extend([[b['t'],b['o'],b['h'],b['l'],b['c'],b['v']] for b in rows])
-                t=j.get('next_page_token')
-                if not t:break
-                if t in seen:raise ValueError('Repeated pagination token')
-                seen.add(t);params['page_token']=t
-            else:raise ValueError('Pagination limit')
-            # Missing symbols or duplicate/off-grid/invalid bars still handled by exact() below.
-            # Cache only complete-length prior windows; never cache incomplete provider responses.
-            if prior and all(len(chunk.get(symbol,[]))==int((end-op)/m.STEP) for symbol in symbols):PRIOR_CACHE.put(key,chunk)
-        for symbol,rows in chunk.items():out.setdefault(symbol,[]).extend(rows)
+        prior=i<len(windows)-1;intervals=required033(c,i,op,end)
+        if not intervals:continue
+        chunk={};miss=[]
+        def key(s):return ('033','sip','raw',s,str(op),str(end),tuple((str(a),str(b)) for a,b in intervals))
+        for s in symbols:
+            v=PRIOR_CACHE.get(key(s)) if prior and not fresh else None
+            if v is not None:chunk[s]=v;stats['prior_hits']+=1
+            else:miss.append(s)
+        if miss:chunk.update(fetch_window033(miss,op,end,stats))
+        good={s:window_ok033(chunk.get(s,[]),intervals,op,end) for s in symbols};gaps=[s for s in symbols if not good[s]]
+        stats['initial_gap_windows']+=len(gaps)
+        if gaps and recover:
+            stats['retry_symbols']+=len(gaps);before=stats['provider_pages']
+            try:
+                retry=fetch_window033(gaps,op,end,stats)
+                for s in gaps:
+                    # Replace only with a complete independently validated window from the same feed.
+                    # No interpolation, forward fill, cross-feed blending or synthetic volume.
+                    v=retry.get(s,[])
+                    if window_ok033(v,intervals,op,end):chunk[s]=v;good[s]=True;stats['recovered_windows']+=1
+            except (ValueError,TimeoutError,URLError):stats['retry_failures']+=1
+            finally:stats['retry_pages']+=stats['provider_pages']-before
+        for s in symbols:
+            v=chunk.get(s,[])
+            ok=good[s]
+            if not ok:stats['remaining_gap_windows']+=1
+            if prior and ok:PRIOR_CACHE.put(key(s),v)
+            if v:out.setdefault(s,[]).extend(v)
     fs={}
     for symbol,rows in out.items():
         try:fs[symbol]=m.frame(rows)
         except ValueError:pass
     return fs
+
+def diagnose033(f,c):
+    if f is None:return 'No usable symbol bars'
+    try:m.exact(f,c['open'],c['cutoff'])
+    except ValueError as e:return 'Current session: '+str(e)
+    try:m.exact(f,c['prior'][0][1]-m.STEP,c['prior'][0][1])
+    except ValueError as e:return 'Previous close: '+str(e)
+    return 'RVOL baseline / other validation'
 
 def hunter_start():
     rows=constituents();obs=replay.reference();c=m.context(obs)
@@ -223,13 +272,14 @@ def hunter_batch(p):
     if obs>replay.reference(now) or now-obs>pd.Timedelta(days=7):raise ValueError('Snapshot outside historical window')
     c=m.context(obs);allrows={r['symbol']:r for r in constituents()};syms=p['symbols']
     if not isinstance(syms,list) or not 1<=len(syms)<=25 or len(set(syms))!=len(syms) or any(s not in allrows for s in syms):raise ValueError('Invalid batch')
-    bench=p.get('benchmark') is True;fresh=p.get('fresh') is True
-    key=(str(c['cutoff']),tuple((s,allrows[s].get('sector','')) for s in syms),bench)
+    bench=p.get('benchmark') is True;fresh=p.get('fresh') is True;recover=p.get('recover',True) is True
+    key=(str(c['cutoff']),tuple((s,allrows[s].get('sector','')) for s in syms),bench,recover)
     z=BATCH_CACHE.get(key) if not fresh else None
     if z is not None:
         z['observed']=str(c['now']);z['speed']={'batch_hit':1,'prior_hits':0,'provider_pages':0};return z
-    stats={};fs=sip_frames(list(dict.fromkeys(syms+(inst.BENCH if bench else []))),c,fresh=fresh,stats=stats)
+    stats={};fs=sip_frames(list(dict.fromkeys(syms+(inst.BENCH if bench else []))),c,fresh=fresh,stats=stats,recover=recover)
     z=classify(fs,[allrows[s] for s in syms],c)
+    z['diagnostics']={s:diagnose033(fs.get(s),c) for s in z['errors']}
     if bench:z['market']=inst.market_context(fs,c)
     z.update(source='Alpaca SIP historical ≥20min | WATCH ONLY',live=False,mode='DELAYED_SIP',symbols=syms)
     z['speed']=dict(stats,batch_hit=0)
@@ -279,6 +329,107 @@ def score_candidate(p):
         if sc and view=='Near Miss' and sc['label']!='NO CHASE':sc['label']='NEAR / NOT QUALIFIED'
     return dict(score=sc,annual=a,sector=sector,source='SEC annual 10-K as filed; valuation proxy; split basis not independently verified')
 
+# 003.4: two-stage same-feed screening, separate original Windows EOD value review.
+import smart_entry034 as smart034
+from portfolio006 import metrics as eod_metrics034
+FAST_CACHE034=ByteCache(4*1024*1024,600)
+DAILY_CACHE034=ByteCache(4*1024*1024,21600)
+FIVE034=pd.Timedelta(minutes=5)
+YAHOO_DAILY_LOCK034=threading.Lock()
+
+def hybrid_start034():
+    a=hunter_start();c=m.context(m.utc(a['observed']));cut=c['cutoff'].floor('5min')
+    if cut-c['open']<7*FIVE034:raise ValueError('Need 35 completed minutes for hybrid screening; retry later or full scan')
+    obs=cut+pd.Timedelta(seconds=5);c=m.context(obs)
+    a.update(observed=str(obs),cutoff=str(c['cutoff']),mode='HYBRID_SIP',screen='5Min');return a
+
+def batch_symbols034(p,limit):
+    allrows={r['symbol']:r for r in constituents()};syms=p['symbols']
+    if not isinstance(syms,list) or not 1<=len(syms)<=limit or len(set(syms))!=len(syms) or any(s not in allrows for s in syms):raise ValueError('Invalid batch')
+    return syms,allrows
+
+def fetch5_034(syms,op,end,stats):
+    params=dict(symbols=','.join(syms),timeframe='5Min',start=op.isoformat(),end=(end-FIVE034).isoformat(),limit=10000,adjustment='raw',feed='sip',sort='asc');chunk={};seen=set()
+    for _ in range(10):
+        stats['provider_pages']+=1;j=data_call(params)
+        for s,rows in j.get('bars',{}).items():
+            if s not in syms:raise ValueError('Unexpected symbol')
+            if any(not op<=m.utc(b['t'])<end or m.utc(b['t'])!=m.utc(b['t']).floor('5min') for b in rows):raise ValueError('Invalid 5m timestamp')
+            chunk.setdefault(s,[]).extend([[b['t'],b['o'],b['h'],b['l'],b['c'],b['v']] for b in rows])
+        t=j.get('next_page_token')
+        if not t:return chunk
+        if t in seen:raise ValueError('Repeated pagination')
+        seen.add(t);params['page_token']=t
+    raise ValueError('5m pagination limit')
+
+def exact5_034(rows,op,end):
+    f=m.frame(rows);idx=pd.date_range(op,end-FIVE034,freq=FIVE034);z=f.reindex(idx)
+    if len(z)!=len(f) or not len(z) or not np.isfinite(z.to_numpy()).all():raise ValueError('Missing/invalid 5m bars')
+    if (z[m.COLS[:4]]<=0).any().any() or (z.Volume<0).any() or (z.High<z[['Open','Close','Low']].max(axis=1)).any() or (z.Low>z[['Open','Close','High']].min(axis=1)).any():raise ValueError('Invalid 5m OHLCV')
+    return z
+
+def coarse034(current,previous,c):
+    z=exact5_034(current,c['open'],c['cutoff']);cl=c['prior'][0][1];prev=float(exact5_034(previous,cl-FIVE034,cl).Close.iloc[-1]);price=float(z.Close.iloc[-1]);vol=float(z.Volume.sum())
+    if vol<=0 or len(z)<7:raise ValueError('Insufficient 5m volume/history')
+    day=100*(price/prev-1);m30=100*(price/z.Close.iloc[-7]-1);m5=100*(price/z.Close.iloc[-2]-1);dollar=float((z.Close*z.Volume).sum());vwap=float((((z.High+z.Low+z.Close)/3)*z.Volume).sum()/vol);dist=100*(price/vwap-1)
+    # Loose screen only; no RVOL claim. Separate early proxy keeps modest breakouts in pool.
+    if price<5 or dollar<750000 or day>50:return None
+    clip=lambda v:max(0.,min(1.,v))
+    momentum=50*clip(day/8)+35*clip(m30/3)+15*clip((math.log10(dollar)-6)/2)
+    early=30*clip(m5/.7)+25*clip(m30/1.5)+20*clip(1-abs(dist-.65)/2)+15*clip(1-abs(day-1.5)/4)+10*(price>float(z.High.iloc[-5:-1].max()))
+    return dict(price=price,coarse_momentum=round(momentum,4),coarse_early=round(early,4),day_pct=day,m30=m30,m5=m5)
+
+def hybrid_batch034(p):
+    obs=m.utc(p['observed']);now=m.utc()
+    if obs>replay.reference(now) or now-obs>pd.Timedelta(days=7):raise ValueError('Snapshot outside historical window')
+    c=m.context(obs)
+    if c['cutoff']!=c['cutoff'].floor('5min'):raise ValueError('Hybrid cutoff not aligned')
+    syms,allrows=batch_symbols034(p,50);key=(str(c['cutoff']),tuple(syms));cached=FAST_CACHE034.get(key) if not p.get('fresh') else None
+    if cached is not None:cached['speed']={'provider_pages':0,'batch_hit':1};return cached
+    stats={'provider_pages':0,'batch_hit':0};cl=c['prior'][0][1];prev=fetch5_034(syms,cl-FIVE034,cl,stats);curr=fetch5_034(syms,c['open'],c['cutoff'],stats);rows=[];err={};valid=0
+    for s in syms:
+        try:
+            q=coarse034(curr.get(s,[]),prev.get(s,[]),c);valid+=1
+            if q:rows.append(dict(q,**allrows[s]))
+        except (ValueError,KeyError,IndexError) as e:err[s]=str(e)[:120]
+    out=dict(symbols=syms,total=len(syms),valid=valid,cutoff=str(c['cutoff']),rows=rows,errors=err,speed=stats)
+    if valid==len(syms):FAST_CACHE034.put(key,out)
+    return out
+
+def smart_start034():
+    rows=constituents();now=m.utc();cal=m.xc.get_calendar('XNYS');safe=now-pd.Timedelta(minutes=20);d=cal.date_to_session(pd.Timestamp(safe.tz_convert('America/New_York').date()),direction='previous')
+    if safe<cal.session_close(d):d=cal.previous_session(d)
+    return dict(revision=BUILD_REV,symbols=rows,day=str(d.date()),cutoff=str(cal.session_close(d)),source='Yahoo daily EOD (Windows 006.3) + SEC TTM (006.5), watch only')
+
+def smart_batch034(p):
+    from datetime import date
+    day=date.fromisoformat(p['day']);latest=smart_start034()['day']
+    if p['day']!=latest:raise ValueError('EOD session changed; rescan')
+    syms,allrows=batch_symbols034(p,25);key=(str(day),tuple(syms));z=DAILY_CACHE034.get(key) if not p.get('fresh') else None
+    if z is not None:return z
+    # yfinance download has had process-global state in some releases. Serialize daily batches.
+    with YAHOO_DAILY_LOCK034:stats,errors=hunter.batch(syms,day)
+    rank=hunter.rank([allrows[s] for s in syms],stats)
+    out=dict(symbols=syms,day=str(day),valid=len(stats),total=len(syms),rows=rank,errors=errors)
+    if len(stats)==len(syms):DAILY_CACHE034.put(key,out)
+    return out
+
+@lru_cache(maxsize=256)
+def smart_fund034(symbol,day,bucket):
+    agent=os.environ.get('SEC_USER_AGENT','');mapping=sec_map032(agent,bucket);matches=[r for r in mapping.values() if str(r['ticker']).upper()==symbol.replace('.','-').upper()]
+    if len(matches)!=1:raise ValueError('SEC ticker mapping missing/ambiguous')
+    cik=str(matches[0]['cik_str']).zfill(10);raw=sec_json032('https://data.sec.gov/api/xbrl/companyfacts/CIK'+cik+'.json',agent)
+    if str(raw.get('cik')).zfill(10)!=cik:raise ValueError('CIK mismatch')
+    return dict(smart034.summarize(symbol,raw,day),asof=day)
+
+def smart_score034(p):
+    row=p['row'];day=p['day'];s=row['symbol'];allrows={r['symbol']:r for r in constituents()}
+    if day!=smart_start034()['day'] or s not in allrows or row.get('date')!=day:raise ValueError('Invalid EOD row')
+    with SEC_LOCK:a=smart_fund034(s,day,int(time.time()//21600))
+    f=smart034.evaluate(dict(row,sector=allrows[s]['sector']),a,day)
+    return dict(fund=f,period=a.get('period'),filed=a.get('filed'),source='Original Windows 006.5 quality/value screen, TTM EPS approximate; share basis unverified')
+
+
 class H(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
     def allowed_origin(self):
@@ -309,7 +460,7 @@ class H(BaseHTTPRequestHandler):
         try:
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=100000:raise ValueError('Invalid body size')
-            p=json.loads(self.rfile.read(n)); fn={'/api/scan':scan,'/api/inspect':inspect,'/api/test':lambda p:test_connection(),'/api/hunter/start':lambda p:hunter_start(),'/api/hunter/batch':hunter_batch,'/api/score':score_candidate}[self.path];self.send(200,fn(p))
+            p=json.loads(self.rfile.read(n)); fn={'/api/scan':scan,'/api/inspect':inspect,'/api/test':lambda p:test_connection(),'/api/hunter/start':lambda p:hunter_start(),'/api/hunter/batch':hunter_batch,'/api/score':score_candidate,'/api/hybrid/start':lambda p:hybrid_start034(),'/api/hybrid/batch':hybrid_batch034,'/api/smart/start':lambda p:smart_start034(),'/api/smart/batch':smart_batch034,'/api/smart/score':smart_score034}[self.path];self.send(200,fn(p))
         except (ValueError,KeyError,TypeError) as e:self.send(400,{'error':str(e)[:200]})
         except Exception as e:self.send(502,{'error':type(e).__name__+' — ตรวจสอบสิทธิ์ข้อมูล/เครือข่าย'})
         finally:lock.release()
