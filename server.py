@@ -74,11 +74,11 @@ from datetime import datetime, timedelta
 import urllib.request, urllib.parse
 import numpy as np
 import hunter0063 as hunter
-ROUTES=('/api/scan','/api/inspect','/api/test','/api/hunter/start','/api/hunter/batch','/api/score','/api/hybrid/start','/api/hybrid/batch','/api/smart/start','/api/smart/batch','/api/smart/score')
+ROUTES=('/api/scan','/api/inspect','/api/test','/api/hunter/start','/api/hunter/batch','/api/score','/api/hybrid/start','/api/hybrid/batch','/api/smart/start','/api/smart/batch','/api/smart/score','/api/unified/start','/api/unified/status')
 UNIVERSE_CACHE=None
 LAST_DATA_CALL=0.0
 DATA_LOCK=threading.Lock(); UNIVERSE_LOCK=threading.Lock(); SEC_LOCK=threading.RLock(); LAST_SEC=0.0
-BUILD_REV='003.4'
+BUILD_REV='003.5'
 
 class ByteCache:
     # Bound memory on free 512MB instance. Store compressed payloads, no credentials.
@@ -414,7 +414,7 @@ def smart_batch034(p):
     if len(stats)==len(syms):DAILY_CACHE034.put(key,out)
     return out
 
-@lru_cache(maxsize=256)
+@lru_cache(maxsize=1024)
 def smart_fund034(symbol,day,bucket):
     agent=os.environ.get('SEC_USER_AGENT','');mapping=sec_map032(agent,bucket);matches=[r for r in mapping.values() if str(r['ticker']).upper()==symbol.replace('.','-').upper()]
     if len(matches)!=1:raise ValueError('SEC ticker mapping missing/ambiguous')
@@ -429,6 +429,16 @@ def smart_score034(p):
     f=smart034.evaluate(dict(row,sector=allrows[s]['sector']),a,day)
     return dict(fund=f,period=a.get('period'),filed=a.get('filed'),source='Original Windows 006.5 quality/value screen, TTM EPS approximate; share basis unverified')
 
+
+from unified035 import Service
+
+def fund035(s,day):
+    return smart_fund034(s,day,int(time.time()//21600))
+UNIFIED035=Service(smart_start034,smart_batch034,fund035)
+
+def unified_start035(p):return UNIFIED035.begin(bool(p.get('fresh',False)))
+
+def unified_status035(p):return UNIFIED035.get()
 
 class H(BaseHTTPRequestHandler):
     def log_message(self,*args):pass
@@ -460,7 +470,7 @@ class H(BaseHTTPRequestHandler):
         try:
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=100000:raise ValueError('Invalid body size')
-            p=json.loads(self.rfile.read(n)); fn={'/api/scan':scan,'/api/inspect':inspect,'/api/test':lambda p:test_connection(),'/api/hunter/start':lambda p:hunter_start(),'/api/hunter/batch':hunter_batch,'/api/score':score_candidate,'/api/hybrid/start':lambda p:hybrid_start034(),'/api/hybrid/batch':hybrid_batch034,'/api/smart/start':lambda p:smart_start034(),'/api/smart/batch':smart_batch034,'/api/smart/score':smart_score034}[self.path];self.send(200,fn(p))
+            p=json.loads(self.rfile.read(n)); fn={'/api/scan':scan,'/api/inspect':inspect,'/api/test':lambda p:test_connection(),'/api/hunter/start':lambda p:hunter_start(),'/api/hunter/batch':hunter_batch,'/api/score':score_candidate,'/api/hybrid/start':lambda p:hybrid_start034(),'/api/hybrid/batch':hybrid_batch034,'/api/smart/start':lambda p:smart_start034(),'/api/smart/batch':smart_batch034,'/api/smart/score':smart_score034,'/api/unified/start':unified_start035,'/api/unified/status':unified_status035}[self.path];self.send(200,fn(p))
         except (ValueError,KeyError,TypeError) as e:self.send(400,{'error':str(e)[:200]})
         except Exception as e:self.send(502,{'error':type(e).__name__+' — ตรวจสอบสิทธิ์ข้อมูล/เครือข่าย'})
         finally:lock.release()

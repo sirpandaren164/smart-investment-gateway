@@ -1,0 +1,9 @@
+Mobile Build 003.4 — Gateway FULL RESTORE
+สำหรับ Repository smart-investment-gateway (แนะนำ Private)
+แตก ZIP แล้วอัปโหลดไฟล์และโฟลเดอร์ทั้งหมดที่ root ของ repository; ต้องมี Dockerfile, server.py, smart_entry034.py, requirements.txt, core/ และ static/.
+ถ้ามี Render เดิม ไม่ต้องสร้างใหม่ ไม่ต้องแก้ Environment Variables และไม่ต้อง regenerate token. รอสถานะ Live จาก Auto-Deploy.
+ถ้าสร้าง Render ใหม่ด้วยตนเอง: Web Service, Docker, main, Free; root directory ว่าง; Dockerfile ./Dockerfile; health check /.
+ตั้ง ALPACA_KEY, ALPACA_SECRET, APP_ACCESS_TOKEN (>=24 ตัวอักษร), SEC_USER_AGENT (ชื่อแอป + อีเมลจริง), PAGES_ORIGIN=https://sirpandaren164.github.io บน Render เท่านั้น. ไม่มีรหัสจริงใน ZIP.
+ใช้ GitHub Mobile FULL RESTORE แยกต่างหากกับ smart-investment-mobile. หน้า static ใน Gateway คงรุ่นฐานเดิมไว้สำหรับ health check ตามแพตช์ต้นฉบับ; ใช้งานหน้าจอ 003.4 ที่ GitHub Pages.
+README_003_4.txt และ TEST_RESULTS_003_4.txt เป็นเอกสารแพตช์เดิม; ไม่ต้องติดตั้ง 003.3 ก่อนเมื่อใช้ชุด FULL RESTORE. ไม่ต้องใช้ Blueprint render.yaml กับบริการเดิม (ชื่อบริการใน Blueprint ฐานเดิมต่างจากบริการที่ใช้งาน).
+ชุดนี้ประกอบจากไฟล์ต้นฉบับที่มีอยู่จริง; ไม่เปลี่ยนสูตรและไม่ทดสอบตลาดจริงใหม่. WATCH ONLY.
