@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: smart-investment-mobile
+    runtime: docker
+    plan: free
+    healthCheckPath: /
+    envVars:
+      - key: APP_ACCESS_TOKEN
+        generateValue: true
+      - key: ALPACA_KEY
+        sync: false
+      - key: ALPACA_SECRET
+        sync: false
+      - key: SEC_USER_AGENT
+        sync: false
+      - key: PAGES_ORIGIN
+        sync: false

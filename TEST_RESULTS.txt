@@ -1,0 +1,13 @@
+M001 — simulated tests, not investment performance certification
+PASS core imports (original modules)
+PASS demo top 10 / no live flag
+PASS mobile viewport 390x844 no horizontal overflow
+PASS early breakout subset
+PASS technical score and chart display
+PASS manually entered fractional portfolio NAV and P/L arithmetic
+PASS M19 economic summary import (synthetic)
+PASS offline live-data gate
+PASS browser script no uncaught errors in in-memory rendering
+PASS HTTP API rejects wrong token
+PASS HTTP API validates watchlist
+NOT TESTED: actual market endpoints, Android/iOS hardware, persistent localStorage across navigation, PWA installation, cloud deployment, actual 12-month backtest. Browser navigation blocked by test environment; in-memory UI rendered with Chromium.
